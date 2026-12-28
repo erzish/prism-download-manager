@@ -267,6 +267,68 @@ fn set_favourite(
 }
 
 #[tauri::command]
+pub async fn send_network_configured(window: tauri::WebviewWindow) -> CmdResult<&'static str> {
+    if window.label() != "send" {
+        return Err("wrongWindow".into());
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(crate::direct_setup::configured)
+            .await
+            .map_err(|_| "rulesRead".to_string())?
+    }
+    #[cfg(not(windows))]
+    Ok("unsupported")
+}
+
+#[tauri::command]
+pub fn send_login(window: tauri::WebviewWindow, enabled: Option<bool>) -> CmdResult<bool> {
+    if window.label() != "send" {
+        return Err("wrongWindow".into());
+    }
+    #[cfg(windows)]
+    {
+        crate::direct_setup::login(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn send_configure_network(
+    window: tauri::WebviewWindow,
+    send: State<'_, Send>,
+) -> CmdResult<()> {
+    if window.label() != "send"
+        || !send.0.is_running()
+        || send.0.status().port != prism_send::proto::DEFAULT_PORT
+    {
+        return Err("wrongPort".into());
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(crate::direct_setup::request)
+            .await
+            .map_err(|_| "rulesFailed".to_string())??;
+        send.0.refresh();
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    Err("unsupported".into())
+}
+
+#[tauri::command]
+pub async fn send_check_route(
+    send: State<'_, Send>,
+    id: String,
+) -> CmdResult<prism_send::RouteStatus> {
+    Ok(send.0.routes(&id).await)
+}
+
+#[tauri::command]
 pub async fn send_refresh(send: State<'_, Send>) -> CmdResult<()> {
     send.0.refresh();
     Ok(())
@@ -290,8 +352,14 @@ pub async fn send_items(
     send: State<'_, Send>,
     devices: Vec<String>,
     items: Vec<SendItem>,
+    direct_only: Option<bool>,
+    endpoints: Option<Vec<String>>,
 ) -> CmdResult<Vec<String>> {
-    send.0.send(&devices, items)
+    if let Some(ips) = endpoints {
+        return send.0.send_selected(&devices, &ips, items);
+    }
+    send.0
+        .send_via(&devices, items, direct_only.unwrap_or(false))
 }
 
 #[tauri::command]

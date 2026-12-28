@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Checkbox, Switch, TextArea, TextField } from "../components/Controls";
 import { Modal } from "../components/Modal";
 import { FileTile, ProgressBar } from "../components/Visuals";
@@ -10,13 +10,14 @@ import { formatAgo, formatBytes, formatSpeed } from "../lib/format";
 import { t } from "../lib/i18n";
 import { openUrl } from "../lib/links";
 import { fullPath } from "../lib/paths";
-import { showInFolderLabel } from "../lib/platform";
+import { IS_WINDOWS, showInFolderLabel } from "../lib/platform";
 import { fileVisual } from "../lib/present";
 import {
   type HistoryEntry,
   type IncomingRequest,
   type PathInfo,
   type SendDevice,
+  type RouteStatus,
   type SendEvent,
   type SendItem,
   type SendStatus,
@@ -27,11 +28,14 @@ import {
   filesSummary,
   firstUrl,
   isActive,
+  directLabel,
   networkLabel,
+  pathName,
   onSendEvent,
   send,
   sendProblem,
   transferLine,
+  transferEndpoint,
 } from "../lib/send";
 import { useApp } from "../lib/store";
 import { attempt, toast } from "../lib/ui";
@@ -58,6 +62,7 @@ async function choose(folder: boolean): Promise<string[]> {
  * them. Listens only while this window is open.
  */
 export default function SendWindow({ route }: { route: SendRoute }) {
+  const wakeRoutes = useRef<(id?: string) => void>(() => {});
   const [status, setStatus] = useState<SendStatus | null>(null);
   const [devices, setDevices] = useState<SendDevice[]>([]);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
@@ -95,6 +100,9 @@ export default function SendWindow({ route }: { route: SendRoute }) {
       switch (e.type) {
         case "status":
           setStatus(e.payload);
+          break;
+        case "routeChanged":
+          wakeRoutes.current(e.payload);
           break;
         case "devices":
           setDevices(e.payload);
@@ -210,14 +218,88 @@ export default function SendWindow({ route }: { route: SendRoute }) {
   const network = status?.interfaces[0];
   const items: SendItem[] = mode === "text" ? (text.trim() ? [{ kind: "text", value: text }] : []) : staged.filter((s) => !s.missing).map((s) => ({ kind: "path", value: s.path }));
   const targets = devices.filter((d) => selected.has(d.id));
-  const canSend = !!status?.running && items.length > 0 && targets.length > 0 && !sending;
+  const cableAvailable = !!status?.interfaces.some((i) => i.kind === "wired" && i.ip.startsWith("169.254."));
+  const [preferences, setPreferences] = useState<Record<string, RouteChoice>>({});
+  const chooseRoute = (d: SendDevice, route: RouteChoice) => {
+    wakeRoutes.current(d.id);
+    setPreferences((prev) => ({ ...prev, [d.id]: route }));
+    if (d.verified) {
+      try { localStorage.setItem("prism.direct.route." + d.id, route); }
+      catch { toast("Не удалось сохранить выбор после перезапуска"); }
+    }
+    setSelected((prev) => new Set([...prev, d.id]));
+  };
+  const routeKey = JSON.stringify([devices.filter((d) => d.prism).map((d) => [d.id, d.ip, d.verified]), status?.interfaces]);
+  const [checked, setChecked] = useState<{ key: string; paths: Map<string, RouteStatus> }>();
+  useEffect(() => {
+    if (!IS_WINDOWS || !status?.running) return;
+    const [peers]: [[string, string, boolean][]] = JSON.parse(routeKey);
+    if (!peers.length) return;
+    let stopped = false;
+    const paths = new Map<string, RouteStatus>();
+    const timers = new Map<string, number>();
+    const busy = new Set<string>();
+    const again = new Set<string>();
+    const check = async (id: string) => {
+      if (stopped) return;
+      if (busy.has(id)) {
+        again.add(id);
+        return;
+      }
+      window.clearTimeout(timers.get(id));
+      busy.add(id);
+      const result = await send.checkRoute(id).catch(() => undefined);
+      if (stopped) return;
+      busy.delete(id);
+      if (result) paths.set(id, result);
+      else paths.delete(id);
+      // Publish each peer independently. A silent device must not delay other cards.
+      setChecked({ key: routeKey, paths: new Map(paths) });
+      const waiting = !result || (cableAvailable && (!result.ethernet || !result.incoming));
+      const delay = again.delete(id) ? 60 : waiting ? 650 : 2500;
+      timers.set(id, window.setTimeout(() => void check(id), delay));
+    };
+    const refresh = (id?: string) => {
+      for (const [peer] of peers) if (!id || id === peer) void check(peer);
+    };
+    const focus = () => refresh();
+    wakeRoutes.current = refresh;
+    window.addEventListener("focus", focus);
+    refresh();
+    return () => {
+      stopped = true;
+      wakeRoutes.current = () => {};
+      window.removeEventListener("focus", focus);
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
+  }, [routeKey, cableAvailable, status?.running]);
+  const links = new Map<string, PeerLink>();
+  for (const d of devices) {
+    if (!IS_WINDOWS || !d.prism) continue;
+    const info = checked?.key === routeKey ? checked.paths.get(d.id) : undefined;
+    const routes = info ?? emptyRoutes;
+    const choice = preferences[d.id] ?? savedRoute(d) ?? (cableAvailable ? "ethernet" : "network");
+    const altIp = routes.network ?? routes.incomingNetwork ?? (!d.ip.startsWith("169.254.") ? d.ip : "");
+    const nets = status?.interfaces ?? [];
+    const other = altIp ? pathName(altIp, nets) : nets.some((i) => i.kind === "wifi") ? "Wi-Fi" : "Локальная сеть";
+    links.set(d.id, { routes, choice, other, checking: !info });
+  }
+  const endpoints = targets.map((d) => {
+    const link = links.get(d.id);
+    return link ? link.routes[link.choice] : "";
+  });
+  const waiting = endpoints.some((ip) => ip === null);
+  const waitingLink = targets.length === 1 ? links.get(targets[0].id) : undefined;
+  const waitLabel = waitingLink?.checking ? "Проверка связи…" : waitingLink?.choice === "ethernet" && waitingLink.routes.incoming
+    ? "Ethernet · только приём" : "Ждём связь для отправки";
+  const canSend = !waiting && !!status?.running && items.length > 0 && targets.length > 0 && !sending;
   const stagedTotal = staged.reduce((s, x) => s + x.size, 0);
   const stagedFiles = staged.reduce((s, x) => s + x.files, 0);
 
   const doSend = async () => {
     if (!canSend) return;
     setSending(true);
-    const ids = await attempt(send.items(targets.map((d) => d.id), items), t("Could not send"));
+    const ids = await attempt(send.items(targets.map((d) => d.id), items, IS_WINDOWS ? endpoints.map((ip) => ip ?? "") : undefined), IS_WINDOWS ? "Проверьте выбранную сеть и повторите отправку" : t("Could not send"));
     setSending(false);
     if (ids) {
       if (mode === "text") setText("");
@@ -268,6 +350,9 @@ export default function SendWindow({ route }: { route: SendRoute }) {
         <aside className="send__side">
           <ThisDevice status={status} color={ownColor} network={network} startError={startError} onSettings={() => setSettingsOpen(true)} onRenamed={applySnapshot} />
           <Devices
+            choose={chooseRoute}
+            links={links}
+            live={active.filter((tr) => tr.state === "sending" && tr.peerIp)}
             status={status}
             devices={devices}
             selected={selected}
@@ -398,18 +483,18 @@ export default function SendWindow({ route }: { route: SendRoute }) {
               <span className="send__tagline">{t("Send faster with Prism")}</span>
               <span className="spacer" />
               <button type="button" className="btn btn--primary send__button" disabled={!canSend} onClick={() => void doSend()}>
-                <Icon name="send" size={15} /> {sendLabel}
+                <Icon name="send" size={15} /> {waiting ? waitLabel : sendLabel}
               </button>
             </div>
           </section>
 
-          <Activity transfers={transfers} history={history} folder={folder} onClear={() => void attempt(send.clearHistory(), t("Could not clear the history"))} onForget={(id) => setTransfers((l) => l.filter((x) => x.id !== id))} />
+          <Activity nets={status?.interfaces ?? []} transfers={transfers} history={history} folder={folder} onClear={() => void attempt(send.clearHistory(), t("Could not clear the history"))} onForget={(id) => setTransfers((l) => l.filter((x) => x.id !== id))} />
         </main>
       </div>
 
       <footer className="dialog__footer send__footer">
         <Icon name="info" size={14} className="text-tertiary" />
-        <span className="t-small text-tertiary">{t("Devices find each other on the same Wi‑Fi or network. Prism receives only while this window is open.")}</span>
+        <span className="t-small text-tertiary">{IS_WINDOWS ? "Prism Direct 6 · Выбор сети влияет на следующую отправку. Для приёма оставьте окно открытым." : t("Devices find each other on the same Wi‑Fi or network. Prism receives only while this window is open.")}</span>
         <span className="spacer" />
         <button type="button" className="btn btn--ghost" onClick={close}>
           {t("Close")}
@@ -477,13 +562,13 @@ function ThisDevice({
   const problem = startError ?? status?.problem ?? null;
   const ready = !!status?.running && !problem;
   return (
-    <section className="sdev-me" style={{ ["--beam" as string]: color }} aria-label={t("This device")}>
+    <section className="sdev-me" style={{ ["--beam" as string]: color }} aria-label={IS_WINDOWS ? "Этот компьютер" : t("This device")}>
       <div className="sdev-me__head">
         <span className="sdev-me__orb" aria-hidden>
           <Icon name="monitor" size={18} />
         </span>
         <div className="sdev-me__name">
-          <span className="sdev-me__caption">{t("This device")}</span>
+          <span className="sdev-me__caption">{IS_WINDOWS ? "Этот компьютер" : t("This device")}</span>
           <b className="ellipsis" title={status?.alias}>
             {status?.alias ?? "…"}
           </b>
@@ -533,17 +618,18 @@ function ThisDevice({
         )}
       </AnimatePresence>
 
-      <div className={`sdev-me__state${ready ? " is-ready" : problem ? " is-problem" : ""}`} role="status">
-        <span className={`status-dot${ready ? " status-dot--live" : ""}`} />
+      <div className={`sdev-me__state${ready && !IS_WINDOWS ? " is-ready" : problem ? " is-problem" : ""}`} role="status">
+        <span className={`status-dot${ready && !IS_WINDOWS ? " status-dot--live" : ""}`} />
         {!status && !startError ? (
           <span>{t("Starting…")}</span>
         ) : problem ? (
           <span>{sendProblem(problem)}</span>
         ) : (
-          <span className="ellipsis">{t("Ready to receive · {network}", { network: status?.loopback ? "127.0.0.1" : networkLabel(network) })}</span>
+          <span className="ellipsis">{IS_WINDOWS ? "Адрес этого ПК · " + (network?.ip ?? "—") : t("Ready to receive · {network}", { network: status?.loopback ? "127.0.0.1" : networkLabel(network) })}</span>
         )}
       </div>
-      {ready && status && !status.multicast && !status.loopback && <p className="sdev-me__note">{t("This network hides devices from each other, so Prism looks for them address by address. That takes a few seconds.")}</p>}
+      {IS_WINDOWS && status?.cablePending && !status.interfaces.some((i) => i.kind === "wired" && i.ip.startsWith("169.254.")) && <p className="sdev-me__note">Кабель подключён. Ждём IP-адрес от Windows…</p>}
+      {!IS_WINDOWS && ready && status && !status.multicast && !status.loopback && <p className="sdev-me__note">{t("This network hides devices from each other, so Prism looks for them address by address. That takes a few seconds.")}</p>}
       {ready && status?.otherPort && !status.loopback && <p className="sdev-me__note">{t("Another app uses Prism Send’s usual port, so this one uses port {port}.", { port: status.port })}</p>}
       {ready && status?.pin && (
         <p className="sdev-me__note">
@@ -556,7 +642,68 @@ function ThisDevice({
 
 // ---- devices nearby ---------------------------------------------------------------------------
 
-function Devices({ status, devices, selected, onToggle }: { status: SendStatus | null; devices: SendDevice[]; selected: Set<string>; onToggle: (id: string) => void }) {
+type RouteChoice = "ethernet" | "network";
+type PeerLink = { routes: RouteStatus; choice: RouteChoice; other: string; checking: boolean };
+const emptyRoutes: RouteStatus = { ethernet: null, network: null, incoming: false, incomingNetwork: null };
+
+function savedRoute(d: SendDevice): RouteChoice | undefined {
+  try {
+    const saved = d.verified && localStorage.getItem("prism.direct.route." + d.id);
+    if (saved === "ethernet" || saved === "network") return saved;
+  } catch { /* No persistent webview storage. */ }
+}
+
+function linkState(link: PeerLink, kind: RouteChoice) {
+  const out = !!link.routes[kind];
+  const incoming = kind === "ethernet" ? link.routes.incoming : !!link.routes.incomingNetwork;
+  const name = kind === "ethernet" ? "Ethernet" : link.other;
+  const label = link.checking ? "Проверка…" : out && incoming ? "Приём и отправка" :
+    out ? "Можно отправлять" : incoming ? "Только приём" : "Нет связи";
+  return { name, label, out, incoming };
+}
+
+function connectionReport(status: SendStatus | null, targets: SendDevice[], live: Transfer[], links: Map<string, PeerLink>) {
+  const nets = status?.interfaces ?? [];
+  if (live.length) {
+    const paths = new Set(live.map((tr) => pathName(tr.peerIp!, nets)));
+    const path = paths.size === 1 ? [...paths][0] : "разным сетям";
+    const direction = live.length > 1 ? "Передачи" : live[0].direction === "in" ? "Приём" : "Отправка";
+    return { tone: path === "Ethernet" ? "ready" : "wifi", title: `${direction} по ${path === "Локальная сеть" ? "локальной сети" : path}`,
+      note: live.length > 1 ? `Активных передач: ${live.length}` : `${live[0].device.alias} · ${live[0].peerIp}` };
+  }
+  if (!targets.length) return { tone: "search", title: "Выберите получателя", note: "Выберите компьютер в списке." };
+  const selected = targets.map((d) => links.get(d.id)).filter((v): v is PeerLink => !!v);
+  if (selected.some((l) => l.checking)) return { tone: "search", title: selected.some((l) => l.choice === "ethernet") ? "Проверяем Ethernet…" : "Проверяем связь…", note: "Ждём ответа Prism." };
+  if (targets.length > 1) {
+    const waiting = selected.filter((l) => !l.routes[l.choice]).length;
+    return waiting ? { tone: "warn", title: "Проверьте выбор сети", note: `Нет связи для отправки: ${waiting}` }
+      : { tone: "ready", title: "Готово к отправке", note: `Выбрано устройств: ${targets.length}` };
+  }
+  const link = selected[0];
+  if (!link) return { tone: "search", title: targets[0].alias, note: targets[0].ip };
+  const { name, out, incoming } = linkState(link, link.choice);
+  const alt = linkState(link, link.choice === "ethernet" ? "network" : "ethernet");
+  if (out && incoming) {
+    return { tone: link.choice === "ethernet" ? "ready" : "wifi", title: `${name} подключён${name === "Локальная сеть" ? "а" : ""}`,
+      note: "Можно отправлять и принимать файлы." };
+  }
+  if (link.choice === "ethernet" && (out || incoming)) {
+    return { tone: "warn", title: out ? "Ethernet · отправка" : "Ethernet · только приём",
+      note: "Проверяем второе направление. Для этого режима нужен Direct 6 на обоих ПК." };
+  }
+  if (out) return { tone: "warn", title: name + " · отправка", note: "Можно отправлять. Проверяем приём." };
+  if (incoming) return { tone: "warn", title: name + " · только приём",
+    note: alt.out ? "Для отправки выберите " + alt.name + "." : "Проверьте доступ на втором ПК." };
+  if (link.choice === "ethernet" && nets.some((i) => i.kind === "wired" && i.ip.startsWith("169.254."))) {
+    return { tone: "search", title: "Кабель подключён", note: "Ждём ответа Prism по Ethernet." };
+  }
+  return { tone: "warn", title: name + " · нет связи", note: alt.out ? "Для отправки выберите " + alt.name + "." : "Ждём ответа второго ПК." };
+}
+
+function Devices({ status, devices, selected, onToggle, links, choose, live }: {
+  links: Map<string, PeerLink>; choose: (d: SendDevice, choice: RouteChoice) => void; live: Transfer[];
+  status: SendStatus | null; devices: SendDevice[]; selected: Set<string>; onToggle: (id: string) => void;
+}) {
   const [adding, setAdding] = useState(false);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -578,18 +725,130 @@ function Devices({ status, devices, selected, onToggle }: { status: SendStatus |
   };
 
   const running = !!status?.running;
+  const [repair, setRepair] = useState<"idle" | "confirm" | "busy" | "done" | "failed" | "cancelled">("idle");
+  const hasCable = status?.interfaces.some((i) => i.kind === "wired" && i.ip.startsWith("169.254."));
+  const recipients = devices.filter((d) => selected.has(d.id));
+  type RuleState = Awaited<ReturnType<typeof send.networkConfigured>> | "checking" | "unknown";
+  const [firewall, setFirewall] = useState<RuleState>("checking");
+  const inspection = useRef(0);
+  const updating = useRef(false);
+  const [login, setLogin] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(true);
+  const [loginError, setLoginError] = useState(false);
+  const inspect = useCallback(async () => {
+    if (updating.current) return;
+    const id = ++inspection.current;
+    const state = await send.networkConfigured().catch(() => "unknown" as const);
+    if (id !== inspection.current) return;
+    setFirewall(state);
+    if (state === "ready") setRepair("idle");
+    return state;
+  }, []);
+  useEffect(() => {
+    if (!IS_WINDOWS || !running) return;
+    void inspect();
+    void send.login().then(setLogin, () => setLoginError(true)).finally(() => setLoginBusy(false));
+    window.addEventListener("focus", inspect);
+    return () => {
+      ++inspection.current;
+      window.removeEventListener("focus", inspect);
+    };
+  }, [running, inspect]);
+  useEffect(() => {
+    if (!IS_WINDOWS || !running) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void inspect();
+    }, firewall === "ready" ? 60000 : 10000);
+    return () => window.clearInterval(timer);
+  }, [running, inspect, firewall]);
+  const confirmSetup = async () => {
+    const state = await inspect();
+    if (state && state !== "ready" && state !== "unknown") setRepair("confirm");
+  };
+  const setStartup = async (on: boolean) => {
+    setLoginBusy(true);
+    try {
+      const actual = await send.login(on);
+      setLogin(actual);
+      setLoginError(actual !== on);
+    } catch { setLoginError(true); }
+    finally { setLoginBusy(false); }
+  };
+  const report = !devices.length && !live.length
+    ? { tone: "search", title: "Ищем устройства…", note: hasCable ? "Кабель подключён. Ждём ответ Prism." : "Откройте Prism Send на втором ПК." }
+    : connectionReport(status, recipients, live, links);
+  const setup = async () => {
+    updating.current = true;
+    ++inspection.current;
+    setRepair("busy");
+    try {
+      if (inTauri) await send.configureNetwork();
+      setFirewall("ready");
+      setRepair("done");
+    } catch (e) {
+      setRepair(String(e) === "notApproved" ? "cancelled" : "failed");
+    } finally {
+      updating.current = false;
+      if (inTauri) void inspect();
+    }
+  };
   return (
     <section className="sdevs" aria-label={t("Devices nearby")}>
       <div className="sdevs__head">
-        <span className="field__label">{t("Devices nearby")}</span>
+        <span className="field__label">{IS_WINDOWS ? "Устройства рядом" : t("Devices nearby")}</span>
         <span className="spacer" />
         <button type="button" className="btn btn--icon btn--ghost btn--sm" aria-label={t("Add a device by its address")} data-tip={t("Add by address")} disabled={!running} onClick={() => setAdding((v) => !v)}>
           <Icon name="plus" size={14} />
         </button>
-        <button type="button" className="btn btn--icon btn--ghost btn--sm" aria-label={t("Look again")} data-tip={t("Look again")} disabled={!running} onClick={() => void send.refresh()}>
+        <button type="button" className="btn btn--icon btn--ghost btn--sm" aria-label={t("Look again")} data-tip={t("Look again")} disabled={!running} onClick={() => { void inspect(); void send.refresh(); }}>
           <Icon name="retry" size={14} className={status?.scanning ? "anim-spin" : undefined} />
         </button>
       </div>
+
+      {IS_WINDOWS && running && !status?.loopback && (
+        <div className="sdevs__network" data-state={report.tone}>
+          <div className="sdevs__signal" role="status" aria-live="polite">
+            <span className="sdevs__mark" aria-hidden>
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+                {report.tone === "ready" ? <path d="M5 12.5l4.4 4.4L19 7" /> : report.tone === "warn" ? <path d="M12 5v9m0 4v.3" /> : report.tone === "search" ? <><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></> : <path d="M2 8q10-9 20 0M5 12q7-6 14 0M9 16q3-3 6 0M12 20v.1" />}
+              </svg>
+            </span>
+            <span className="sdevs__message"><b>{report.title}</b><small>{report.note}</small></span>
+          </div>
+          {repair !== "confirm" && (
+            <div className="sdevs__actions">
+              {firewall === "ready" ? <small>✓ Правила Windows настроены</small> :
+                firewall === "checking" ? <small>Проверяем правила Windows…</small> :
+                firewall === "unknown" ? <button type="button" className="btn btn--sm btn--ghost" onClick={() => void inspect()}>Проверить правила ещё раз</button> :
+                <div className="sdevs__rules">
+                  <small>{firewall === "moved" ? "Правила для другой копии Prism" :
+                    firewall === "ethernet" ? "✓ Ethernet настроен" :
+                    firewall === "partial" ? "Часть правил не действует" : "Нет правил для этой копии"}</small>
+                  <button type="button" className="btn btn--sm btn--ghost" disabled={repair === "busy" || status?.port !== 53317} onClick={() => void confirmSetup()}>
+                    {repair === "busy" ? "Настройка…" : firewall === "missing" ? "Настроить" : firewall === "ethernet" ? "Дополнить" : "Обновить"}
+                  </button>
+                </div>}
+              <span className="sdevs__switch"><Switch checked={login} onChange={setStartup} disabled={loginBusy} label="Открывать Prism Send при входе" />Открывать Prism Send при входе</span>
+              {loginError && <small>Проверьте автозапуск в настройках Windows.</small>}
+            </div>
+          )}
+          {repair === "confirm" ? (
+            <>
+              <small>Разрешить этой копии Prism входящие TCP и UDP на порту 53317 по прямому кабелю и в частной локальной сети? Windows запросит права администратора.</small>
+              <div>
+                <button type="button" className="btn btn--sm" onClick={() => setRepair("idle")}>Отмена</button>
+                <button type="button" className="btn btn--sm btn--primary" onClick={() => void setup()}>Разрешить</button>
+              </div>
+            </>
+          ) : status?.port !== 53317 ? (
+            <small>Порт 53317 занят. Закройте другую копию Prism или LocalSend и заново откройте Prism Send.</small>
+          ) : repair === "failed" ? (
+            <small role="alert">Не удалось настроить доступ. Проверьте правила Windows для prism.exe на обоих ПК.</small>
+          ) : repair === "cancelled" ? (
+            <small>Windows не подтвердила настройку.</small>
+          ) : null}
+        </div>
+      )}
 
       {adding && (
         <div className="sdevs__add">
@@ -602,9 +861,30 @@ function Devices({ status, devices, selected, onToggle }: { status: SendStatus |
       )}
 
       <div className="sdevs__list" role="listbox" aria-multiselectable aria-label={t("Devices nearby")}>
-        {devices.map((d) => (
-          <DeviceRow key={d.id} device={d} presets={status?.presets ?? []} selected={selected.has(d.id)} onToggle={() => onToggle(d.id)} />
-        ))}
+        {devices.map((d) => {
+          const link = links.get(d.id);
+          const picked = link && linkState(link, link.choice);
+          const dest = link ? link.routes[link.choice] ?? undefined : d.ip;
+          const direct = directLabel(d, status?.interfaces);
+          const label = picked ? (dest ? picked.name + " · " + dest : picked.name + " · " + picked.label) : direct;
+          return (
+            <div key={d.id} className={link ? "speer" : undefined} data-picked={selected.has(d.id)}>
+              <DeviceRow device={d} route={label} presets={status?.presets ?? []} selected={selected.has(d.id)} onToggle={() => onToggle(d.id)} />
+              {link && <div role="group" aria-label={"Сеть для отправки на " + d.alias} className="speer__choices">
+                {(["ethernet", "network"] as const).map((kind) => {
+                  const s = linkState(link, kind);
+                  return <button type="button" key={kind} aria-pressed={link.choice === kind}
+                    data-up={s.incoming && s.out ? "true" : s.incoming || s.out ? "partial" : "false"}
+                    data-tip={kind === "ethernet" ? direct?.replace("Mbps", "Мбит/с") : link.routes.network ?? undefined}
+                    onClick={() => choose(d, kind)}>
+                    <b><i aria-hidden />{s.name}</b>
+                    <small>{s.label}</small>
+                  </button>;
+                })}
+              </div>}
+            </div>
+          );
+        })}
         {running && devices.length === 0 && (
           <div className="sdevs__empty">
             <span className="sradar" aria-hidden>
@@ -613,7 +893,7 @@ function Devices({ status, devices, selected, onToggle }: { status: SendStatus |
               <span />
             </span>
             <b>{t("Looking for devices…")}</b>
-            <span className="t-small text-tertiary">{t("Open Prism Send on the other computer. Phones can use the free LocalSend app. Both need the same Wi‑Fi.")}</span>
+            <span className="t-small text-tertiary">{IS_WINDOWS ? "Откройте Prism Send на втором ПК. Подключите кабель или используйте общую сеть." : t("Open Prism Send on the other computer. Phones can use the free LocalSend app. Both need the same Wi‑Fi.")}</span>
           </div>
         )}
       </div>
@@ -621,7 +901,7 @@ function Devices({ status, devices, selected, onToggle }: { status: SendStatus |
   );
 }
 
-function DeviceRow({ device: d, presets, selected, onToggle }: { device: SendDevice; presets: { name: string; color: string }[]; selected: boolean; onToggle: () => void }) {
+function DeviceRow({ device: d, route, presets, selected, onToggle }: { device: SendDevice; route?: string; presets: { name: string; color: string }[]; selected: boolean; onToggle: () => void }) {
   const canRemember = d.verified && !d.id.includes(":");
   return (
     <div
@@ -643,8 +923,8 @@ function DeviceRow({ device: d, presets, selected, onToggle }: { device: SendDev
       </span>
       <div className="sdevice__txt">
         <b className="ellipsis">{d.alias}</b>
-        <small className="ellipsis">
-          {d.prism ? "Prism" : (d.model ?? t("Device"))} · {d.ip}
+        <small className="ellipsis" data-tip={route}>
+          {route?.replace("Mbps", "Мбит/с") ?? <>{d.prism ? "Prism" : (d.model ?? t("Device"))} · {d.ip}</>}
         </small>
       </div>
       <span className="sdevice__end">
@@ -743,7 +1023,7 @@ function MessageCard({ message: m, onDismiss }: { message: TextMessage; onDismis
 
 // ---- transfers and history ----------------------------------------------------------------------
 
-function Activity({ transfers, history, folder, onClear, onForget }: { transfers: Transfer[]; history: HistoryEntry[]; folder: string; onClear: () => void; onForget: (id: string) => void }) {
+function Activity({ nets, transfers, history, folder, onClear, onForget }: { nets: SendStatus["interfaces"]; transfers: Transfer[]; history: HistoryEntry[]; folder: string; onClear: () => void; onForget: (id: string) => void }) {
   const live = [...transfers].sort((a, b) => b.startedAt - a.startedAt);
   const shownIds = new Set(live.map((x) => x.id));
   const older = history.filter((h) => !shownIds.has(h.id));
@@ -765,7 +1045,7 @@ function Activity({ transfers, history, folder, onClear, onForget }: { transfers
       </div>
       <div className="sact__list">
         {live.map((tr) => (
-          <TransferRow key={tr.id} tr={tr} onForget={() => onForget(tr.id)} />
+          <TransferRow nets={nets} key={tr.id} tr={tr} onForget={() => onForget(tr.id)} />
         ))}
         {older.map((h) => (
           <HistoryRow key={h.id} h={h} />
@@ -795,7 +1075,7 @@ function stateIcon(tr: Transfer): IconName {
   }
 }
 
-function TransferRow({ tr, onForget }: { tr: Transfer; onForget: () => void }) {
+function TransferRow({ nets, tr, onForget }: { nets: SendStatus["interfaces"]; tr: Transfer; onForget: () => void }) {
   const running = isActive(tr.state);
   const first = tr.files[0];
   const title = tr.text != null ? t("Text") : tr.fileCount === 1 && first ? first.name : t("{count} files", { count: tr.fileCount });
@@ -811,6 +1091,7 @@ function TransferRow({ tr, onForget }: { tr: Transfer; onForget: () => void }) {
         </b>
         {running && <ProgressBar value={tr.state === "sending" && tr.total > 0 ? tr.done / tr.total : null} state={tr.state === "sending" ? "active" : "queued"} size="thin" label={title} />}
         <small className={`ellipsis${tone === "failed" ? " text-danger" : ""}`}>
+          {running && tr.peerIp && <strong className="tnum">{transferEndpoint(tr.peerIp, nets)} · </strong>}
           {transferLine(tr)}
           {tr.state === "sending" && tr.speed > 0 && <span className="tnum"> · {formatSpeed(tr.speed)}</span>}
           {tr.fast && tr.state === "sending" && <span className="strans__fast"> · {t("several connections")}</span>}

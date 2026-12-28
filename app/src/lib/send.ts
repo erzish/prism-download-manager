@@ -47,6 +47,7 @@ export interface TransferFile {
 }
 
 export interface Transfer {
+  peerIp?: string;
   id: string;
   direction: "in" | "out";
   device: PeerRef;
@@ -99,6 +100,7 @@ export interface HistoryEntry {
 }
 
 export interface NetInterface {
+  linkMbps?: number;
   name: string;
   ip: string;
   prefix: number;
@@ -112,6 +114,7 @@ export interface SendStatus {
   port: number;
   https: boolean;
   interfaces: NetInterface[];
+  cablePending?: boolean;
   multicast: boolean;
   problem: string | null;
   detail: string | null;
@@ -125,6 +128,7 @@ export interface SendStatus {
 export type SendEvent =
   | { type: "status"; payload: SendStatus }
   | { type: "devices"; payload: SendDevice[] }
+  | { type: "routeChanged"; payload: string }
   | { type: "request"; payload: IncomingRequest }
   | { type: "requestClosed"; payload: { id: string; reason: string } }
   | { type: "message"; payload: TextMessage }
@@ -183,15 +187,21 @@ function get(): Promise<Backend> {
 
 const call = async <T,>(cmd: string, args?: Record<string, unknown>) => (await get()).invoke<T>(cmd, args);
 
+export type RouteStatus = { ethernet: string | null; network: string | null; incoming: boolean; incomingNetwork: string | null };
+
 export const send = {
   start: () => call<SendSnapshot>("send_start"),
   stop: () => call<void>("send_stop"),
   update: (patch: SendSettingsPatch) => call<SendSnapshot>("send_update", { patch }),
   setFavourite: (fingerprint: string, alias: string, on: boolean) => call<SendSnapshot>("send_set_favourite", { fingerprint, alias, on }),
   refresh: () => call<void>("send_refresh"),
+  checkRoute: (id: string) => call<RouteStatus>("send_check_route", { id }),
+  networkConfigured: () => call<"ready" | "ethernet" | "moved" | "partial" | "missing">("send_network_configured"),
+  login: (enabled?: boolean) => call<boolean>("send_login", { enabled }),
+  configureNetwork: () => call<void>("send_configure_network"),
   addDevice: (address: string) => call<SendDevice>("send_add_device", { address }),
   removeDevice: (id: string) => call<void>("send_remove_device", { id }),
-  items: (devices: string[], items: SendItem[]) => call<string[]>("send_items", { devices, items }),
+  items: (devices: string[], items: SendItem[], endpoints?: string[]) => call<string[]>("send_items", { devices, items, endpoints }),
   pin: (transfer: string, pin: string | null) => call<void>("send_pin", { transfer, pin }),
   cancel: (transfer: string) => call<void>("send_cancel", { transfer }),
   respond: (request: string, accept: boolean, files: string[] | null, remember: boolean) => call<void>("send_respond", { request, accept, files, remember }),
@@ -232,6 +242,31 @@ export function beamColor(alias: string, presets: { name: string; color: string 
   let h = 0;
   for (const ch of alias) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return SPECTRUM[h % SPECTRUM.length];
+}
+
+/** Report a direct route only when the peer is using its link-local address. */
+export function directLabel(device: Pick<SendDevice, "ip" | "verified">, networks: NetInterface[] = []): string | undefined {
+  if (!device.verified || !device.ip.startsWith("169.254.")) return;
+  const links = networks.filter((i) => i.kind === "wired" && i.ip.startsWith("169.254."));
+  if (!links.length) return;
+  const speed = links.length === 1 && links[0].linkMbps;
+  return speed ? `Ethernet · ${speed} Mbps` : "Ethernet";
+}
+
+/** The transfer endpoint is captured when the request starts. Discovery may change later. */
+export function transferEndpoint(ip?: string, interfaces: NetInterface[] = []): string {
+  if (!ip) return "";
+  const path = pathName(ip, interfaces);
+  return path === "Локальная сеть" ? ip : `${path} · ${ip}`;
+}
+
+export function pathName(ip: string, interfaces: NetInterface[]) {
+  if (ip.startsWith("169.254.")) return "Ethernet";
+  const ipv4 = (s: string) => s.split(".").reduce((n, v) => (n << 8) | Number(v), 0);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return "Локальная сеть";
+  const routes = interfaces.filter((i) => i.prefix > 0 && i.prefix <= 32 && ((ipv4(i.ip) ^ ipv4(ip)) >>> (32 - i.prefix)) === 0);
+  if (routes.length === 1 && routes[0].kind === "wifi") return "Wi-Fi";
+  return "Локальная сеть";
 }
 
 export function networkLabel(i: NetInterface | undefined): string {

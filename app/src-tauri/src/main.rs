@@ -9,6 +9,8 @@ mod commands;
 #[cfg(windows)]
 mod cpu_env;
 #[cfg(windows)]
+mod direct_setup;
+#[cfg(windows)]
 mod dragged;
 mod i18n;
 mod integration;
@@ -52,6 +54,10 @@ fn leave_windows_folder() {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(direct_setup::SETUP)) {
+        direct_setup::setup_and_exit();
+    }
     #[cfg(windows)]
     cpu_env::restore();
     // Linux: WebKitGTK picks its renderer itself (#36, #41, #44). Prism 1.1.8–1.2.2 forced the
@@ -193,12 +199,14 @@ fn main() {
                     windows::release_main_later(&handle);
                 }
             }
-            // Self-heal browser integration on every start (cheap, idempotent).
-            std::thread::spawn(|| {
-                if let Err(e) = integration::register() {
-                    tracing::warn!("native messaging registration failed: {e}");
-                }
-            });
+            // A side-by-side portable test build must not take over the installed browser host.
+            if option_env!("PRISM_DIRECT_PORTABLE").is_none() {
+                std::thread::spawn(|| {
+                    if let Err(e) = integration::register() {
+                        tracing::warn!("native messaging registration failed: {e}");
+                    }
+                });
+            }
             // macOS and AppImage: bring the extension copy the browser loads up to this version.
             let h = handle.clone();
             std::thread::spawn(move || integration::refresh_extension_copies(&h));
@@ -385,6 +393,10 @@ fn main() {
             send::send_update,
             send::send_set_favourite,
             send::send_refresh,
+            send::send_network_configured,
+            send::send_login,
+            send::send_configure_network,
+            send::send_check_route,
             send::send_add_device,
             send::send_remove_device,
             send::send_items,
@@ -794,6 +806,10 @@ fn local_path(arg: &str) -> Option<String> {
 }
 
 fn handle_args(app: &AppHandle, argv: &[String]) {
+    #[cfg(windows)]
+    if argv.iter().any(|a| a == direct_setup::OPEN_SEND) {
+        let _ = windows::open_send(app, Vec::new());
+    }
     let core = app.state::<Core>().inner().clone();
     for target in open_targets(argv) {
         let is_torrent_file = target.to_ascii_lowercase().ends_with(".torrent")

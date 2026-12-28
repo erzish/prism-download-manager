@@ -131,6 +131,14 @@ export const demo = {
   },
   async invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
     switch (cmd) {
+      case "send_check_route": {
+        const device = devices.find((d) => d.id === args.id);
+        const ip = device?.ip ?? null;
+        const cable = ip?.startsWith("169.254.");
+        return { ethernet: cable ? ip : null, network: cable ? null : ip, incoming: !!cable, incomingNetwork: cable ? null : ip } as T;
+      }
+      case "send_login": return !!args.enabled as T;
+      case "send_network_configured": return "ready" as T;
       case "send_start": {
         status.running = true;
         const ask = new URLSearchParams(location.search).get("send");
@@ -180,6 +188,7 @@ export const demo = {
           const tr: Transfer = {
             id: `t${Date.now()}${id}`,
             direction: "out",
+            peerIp: (args.endpoints as string[] | undefined)?.[ids.length] || d.ip,
             device: { id: d.id, alias: d.alias, deviceType: d.deviceType, prism: d.prism },
             state: "waiting",
             files,
